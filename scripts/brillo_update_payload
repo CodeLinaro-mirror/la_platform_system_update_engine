@@ -372,25 +372,36 @@ extract_image_brillo() {
   local ab_partitions_list
   ab_partitions_list=$(create_tempfile "ab_partitions_list.XXXXXX")
   CLEANUP_FILES+=("${ab_partitions_list}")
-#  if unzip -p "${image}" "META/ab_partitions.txt" >"${ab_partitions_list}"; then
-#    if grep -v -E '^[a-zA-Z0-9_-]*$' "${ab_partitions_list}" >&2; then
-#      die "Invalid partition names found in the partition list."
-#    fi
-#    partitions=($(cat "${ab_partitions_list}"))
-#    if [[ ${#partitions[@]} -eq 0 ]]; then
-#      die "The list of partitions is empty. Can't generate a payload."
-#    fi
-  if unzip -p "${image}" "RADIO/filesmap" >"${ab_partitions_list}"; then
-    sed -i '/#/d;/^$/d;' ${ab_partitions_list}
-    sed -i '/sbl/d;/sec/d;/apdp/d' ${ab_partitions_list}
-    echo "$(awk -v img="${image}" '
+  local filesmap_file
+  local zip_entries
+
+  filesmap_file=$(create_tempfile "filesmap.XXXXXX")
+  zip_entries=$(create_tempfile "zip_entries.XXXXXX")
+  CLEANUP_FILES+=("${filesmap_file}")
+  CLEANUP_FILES+=("${zip_entries}")
+
+  if unzip -p "${image}" "RADIO/filesmap" >"${filesmap_file}"; then
+    sed -i '/#/d;/^$/d;' "${filesmap_file}"
+
+    unzip -Z1 "${image}" >"${zip_entries}"
+
+    awk -v zip_entries="${zip_entries}" '
+    BEGIN {
+      while ((getline entry < zip_entries) > 0)
+        archive[entry] = 1
+      close(zip_entries)
+    }
     {
-        part = $2;
-        n = split(part, arr, "/");
-        pname = arr[n];
-        if (system("unzip -l " img " | grep -qE \"IMAGES/" pname "\\.(ubi|bin|img|elf|mbn)$\"") == 0)
-            print pname;
-    }' ${ab_partitions_list})" > ${ab_partitions_list}
+      # filesmap format:
+      # <filename> <partition_name>
+      filename = $1
+      partition = $2
+
+      if (("RADIO/" filename in archive) ||
+          ("IMAGES/" filename in archive))
+        print partition
+    }' "${filesmap_file}" >"${ab_partitions_list}"
+
     if grep -v -E '^[a-zA-Z0-9_-]*$' "${ab_partitions_list}" >&2; then
       die "Invalid partition names found in the partition list."
     fi
@@ -445,9 +456,42 @@ Disabling deltas for this source version."
 
   local part part_file temp_raw filesize
   for part in "${partitions[@]}"; do
+    #part_file=$(create_tempfile "${part}.img.XXXXXX")
+    #CLEANUP_FILES+=("${part_file}")
+    #unzip -p "${image}" "IMAGES/${part}.img" >"${part_file}"
     part_file=$(create_tempfile "${part}.img.XXXXXX")
     CLEANUP_FILES+=("${part_file}")
-    unzip -p "${image}" "IMAGES/${part}.img" >"${part_file}"
+
+    local mapped_filename
+    local part_image_member
+
+    mapped_filename=$(awk -v partition="${part}" '
+      $2 == partition {
+        print $1
+        exit
+      }
+    ' "${filesmap_file}")
+
+    if [[ -n "${mapped_filename}" ]]; then
+      if grep -Fqx "RADIO/${mapped_filename}" "${zip_entries}"; then
+        part_image_member="RADIO/${mapped_filename}"
+      elif grep -Fqx "IMAGES/${mapped_filename}" "${zip_entries}"; then
+        part_image_member="IMAGES/${mapped_filename}"
+      fi
+    else
+      # Default partitions such as boot, dtbo, and rootfs.
+      part_image_member=$(grep -E \
+         "^IMAGES/${part}\.[[:alnum:]_.+-]+$" \
+        "${zip_entries}" | head -n 1)
+    fi
+
+    if [[ -z "${part_image_member}" ]]; then
+      die "Unable to find image for partition '${part}' in ${image}"
+    fi
+
+    echo "Extracting ${part} from ${part_image_member}"
+    unzip -p "${image}" "${part_image_member}" >"${part_file}" || \
+      die "Failed to extract ${part_image_member}"
 
     # If the partition is stored as an Android sparse image file, we need to
     # convert them to a raw image for the update.
