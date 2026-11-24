@@ -396,7 +396,7 @@ extract_image_brillo() {
       # <filename> <partition_name>
       filename = $1
       partition = $2
-
+      sub(/^.*\//, "", partition)
       if (("RADIO/" filename in archive) ||
           ("IMAGES/" filename in archive))
         print partition
